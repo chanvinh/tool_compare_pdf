@@ -1,0 +1,16 @@
+# Thư mục phụ thuộc (Dependencies)
+node_modules/
+
+# Thư mục chứa kết quả xuất/xử lý
+highlighted_results/
+
+# Thư mục chứa các file PDF dữ liệu mẫu
+sample_pdfs/
+
+# Hoặc bỏ qua tất cả file PDF trong dự án
+*.pdf
+
+# File log và môi trường
+*.log
+.env
+.DS_Store
