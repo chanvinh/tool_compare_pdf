@@ -1,0 +1,98 @@
+// Chạy: npm test. Text mẫu lấy từ text layer của sample_pdfs (910010626, 921004601).
+const assert = require("node:assert");
+const { parseDrawing, parseSir, parseSirResults, compareDocs } = require("./index");
+
+const drawing = parseDrawing(`Description GIFT BOX FOR RNKSRA01B 3D
+ERP No. 910010626 Item ID Rev. 01
+Size 292.00 x 90.00 x 125.00 (mm) First Model 011237025
+Blank Size 502.00 x 455.00 (mm) Tolerance +/-2 (mm)
+Material 350gsm+K3(350gsm+112gsm+ 250gsm; B flute)
+Burst Test 165.00 lbs/sq.in ECT 30 lbs/in Finishing Matte Aqua-base
+Color 2C Drawn By Benjamin.Yin Approved By Joe Deng`);
+
+const sirText = `TTI P/N:
+Rev.
+910010626 01A
+Vật liệu : 350gsm+K3(350gsm+112gsm+ 250gsm; B flute)
+Length/ Chiều dài ±2mm 292 291 292 293 292.00 PASS
+Width/ C hiều rộng ±2mm 90 90 91 89 90.00 PASS
+Height/ Chiều cao ±2mm 125 125 124 126 125.00 PASS
+*Color 2C BLACK + PMS158C Committed to follow TTI color standard N/A
+Gloss Unit 20-30GU Committed to follow TTI color standard N/A`;
+
+const failed = (checks) => checks.filter((c) => !c.ok).map((c) => c.name);
+
+// Phải giống hệt: 01 ≠ 01A, 2C ≠ 2C BLACK + PMS158C.
+assert.deepStrictEqual(failed(compareDocs(drawing, parseSir(sirText))), [
+  "Revision",
+  "Color",
+]);
+
+const goodSirText = sirText
+  .replace("910010626 01A", "910010626 01")
+  .replace("*Color 2C BLACK + PMS158C", "*Color 2C");
+assert.deepStrictEqual(failed(compareDocs(drawing, parseSir(goodSirText))), []);
+
+// Sai kích thước và gloss phải bị bắt.
+const badSir = parseSir(
+  goodSirText.replace("±2mm 125 ", "±2mm 126 ").replace("20-30GU", "55-75GU"),
+);
+assert.deepStrictEqual(failed(compareDocs(drawing, badSir)), [
+  "Dimension",
+  "Gloss Unit",
+]);
+
+// SIR font lệch mã (921004601): nhãn "Width" = "8JEUI", "Color" = "$PMPS".
+const shifted = parseSir(`921004601 01
+A333A(175gsm+112gsmX3+175gsm; BC flute)
+-FOHUI $IJ׊VEËJ ±3mm 310 310 310 310 310.00 PASS
+8JEUI$ IJ׊VSזOH ±3mm 292 292 292 292 292.00 PASS
+)FJHIU $IJ׊VDBP ±3mm 296 296 296 296 296.00 PASS
+$PMPS BLACK $PNNJUUFEUPGPMMPX55*DPMPSTUBOEBSE /"
+(MPTT6OJU $PNNJUUFEUPGPMMPX55*DPMPSTUBOEBSE /"`);
+assert.deepStrictEqual(shifted.dimension, { values: [310, 292, 296], tolerance: 3 });
+assert.strictEqual(shifted.color, "BLACK");
+assert.strictEqual(shifted.glossUnit, "");
+
+// SIR Result: đọc PASS/FAIL/N/A, ô tick, và tự kiểm tra số đo.
+const sirLines = (overrides = {}) => {
+  const rows = {
+    Length: "Length/ Chiều dài ±2mm 292 291 292 293 292.00 PASS",
+    Width: "Width/ C hiều rộng ±2mm 90 90 91 89 90.00 PASS",
+    Height: "Height/ Chiều cao ±2mm 0.00 N/A",
+    "Top flap": "Top flap/ Cánh trên ±2mm 90 90 91 89 90.00 PASS",
+    "Bottom flat": "Bottom flat/ Cánh dưới ±2mm 90 90 91 89 90.00 PASS",
+    Brusting: "Brusting Strength (Lbs/inch )/ Độ bục (≥) 165 170 175 180 175.00 PASS",
+    Edge: "Edge Crush Strength (Lbs/in) / Nén cạnh (≥) 30 35 40 45 40.00 PASS",
+    Weight: "Weight (g)/ Khối lượng (g) ± 10% 141 141 140 142 141.00 PASS",
+    GS1: "GS1 (Barcode verify grade) Result: Meets GS1 standard ✔ N/A",
+    Ink: "Ink Colorfastness Grade 6 or above ✔ N/A",
+    Color: "*Color 2C Committed to follow TTI color standard ✔ N/A",
+    Abrasion: "Abrasion Committed to follow TTI color standard N/A ✔",
+    Surface: "Surface Finishing Committed to follow TTI color standard ✔ N/A",
+    Gloss: "Gloss Unit 20-30GU Committed to follow TTI color standard ✔ N/A",
+    ...overrides,
+  };
+  return Object.values(rows);
+};
+const failedRows = (lines) =>
+  parseSirResults(lines).rows.filter((r) => !r.ok).map((r) => r.name);
+
+assert.deepStrictEqual(failedRows(sirLines()), []);
+assert.strictEqual(parseSirResults(sirLines()).rows.find((r) => r.name === "Abrasion").result, "N/A");
+assert.deepStrictEqual(
+  failedRows(
+    sirLines({
+      Width: "Width/ C hiều rộng ±2mm 90 90 91 89 90.00 FAIL", // SIR ghi FAIL
+      Weight: "Weight (g)/ Khối lượng (g) ± 10% 141 141 160 142 147.67 PASS", // 160 > 141+10%
+      Edge: "Edge Crush Strength (Lbs/in) / Nén cạnh (≥) 30 35 28 45 36.00 PASS", // 28 < 30
+      Ink: "Ink Colorfastness Grade 6 or above N/A", // chưa tick
+      Color: "*Color 2C Committed to follow TTI color standard ✔ N/A ✔", // tick cả 2
+    }),
+  ),
+  ["Width", "Edge Crush Strength", "Weight", "Ink Colorfastness", "Color"],
+);
+// Thiếu một dòng ô tick thì không được đoán thứ tự.
+assert.ok(!parseSirResults(sirLines({ GS1: "" })).allPass);
+
+console.log("OK");
