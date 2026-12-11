@@ -18,7 +18,11 @@ Length/ Chiều dài ±2mm 292 291 292 293 292.00 PASS
 Width/ C hiều rộng ±2mm 90 90 91 89 90.00 PASS
 Height/ Chiều cao ±2mm 125 125 124 126 125.00 PASS
 *Color 2C BLACK + PMS158C Committed to follow TTI color standard N/A
-Gloss Unit 20-30GU Committed to follow TTI color standard N/A`;
+Gloss Unit 20-30GU Committed to follow TTI color standard N/A
+Corrugated,Brushed 10 ± 8 GU
+20 ± 10 GU Milwaukee
+Matte coating 25 ± 5 GU
+Gloss coating 65 ± 10 GU for Reference`;
 
 const failed = (checks) => checks.filter((c) => !c.ok).map((c) => c.name);
 
@@ -41,6 +45,22 @@ assert.deepStrictEqual(failed(compareDocs(drawing, badSir)), [
   "Dimension",
   "Gloss Unit",
 ]);
+
+// Bảng gloss đọc từ SIR: dòng chỉ có số bị bỏ qua, ± đổi thành khoảng.
+assert.deepStrictEqual(
+  parseSir(goodSirText).glossTable.map((r) => `${r.key}:${r.gloss}`),
+  ["corrugated:2-18GU", "matte:20-30GU", "gloss:55-75GU"],
+);
+// Finishing Gloss → tra bảng ra 55-75GU, SIR ghi 20-30GU → FAIL.
+assert.deepStrictEqual(
+  failed(compareDocs({ ...drawing, finishing: "UV Gloss" }, parseSir(goodSirText))),
+  ["Gloss Unit"],
+);
+// SIR không in bảng gloss → không tra được → FAIL (không đoán bừa).
+assert.deepStrictEqual(
+  failed(compareDocs(drawing, parseSir(goodSirText.replace(/\nMatte coating[^\n]*/, "")))),
+  ["Gloss Unit"],
+);
 
 // SIR font lệch mã (921004601): nhãn "Width" = "8JEUI", "Color" = "$PMPS".
 const shifted = parseSir(`921004601 01

@@ -1,19 +1,29 @@
+// =====================================================================
+// TOOL SO SÁNH BẢN VẼ (Drawing) VỚI SIR (Sample Inspection Report)
+//
+// Luồng chạy:
+//   1. compareFolder: gom PDF theo 9 số đầu tên file → mỗi nhóm 2 file.
+//   2. processPDF: đọc text từng file (text vector, thiếu P/N thì OCR),
+//      nhận diện là Drawing (có "ERP No.") hay SIR, rồi parse ra dữ liệu.
+//   3. compareDocs: so 6 mục P/N, Revision, Material, Color, Dimension, Gloss.
+//   4. parseSirResults: kiểm tra cột Result của chính SIR (PASS/FAIL, ô tick,
+//      tự tính lại số đo có nằm trong dung sai không).
+//   5. highlightSirMismatches: xuất bản sao SIR, khoanh đỏ các mục FAIL
+//      vào thư mục highlighted_results/.
+// =====================================================================
 const fs = require("fs");
 const path = require("path");
 const Tesseract = require("tesseract.js");
 const { PDFDocument, rgb } = require("pdf-lib");
 
+// Thư mục mặc định khi chạy "node index.js" không truyền tham số.
 const SAMPLE_DIR = path.join(__dirname, "sample_pdfs");
+// Nơi lưu file SIR đã khoanh đỏ.
 const HIGHLIGHTED_DIR = path.join(__dirname, "highlighted_results");
+// pdfjs cần font chuẩn (Helvetica, ZapfDingbats...) để đọc đúng ký tự.
 const STANDARD_FONT_DATA_URL = `${path.dirname(require.resolve("pdfjs-dist/package.json"))}${path.sep}standard_fonts${path.sep}`;
 
-// Gloss mong đợi theo Finishing của bản vẽ, lấy từ bảng "RYOBI Standard" in trong SIR.
-// shortcut: chỉ có Matte/Gloss coating, bổ sung nếu bản vẽ có loại Finishing khác.
-const GLOSS_BY_FINISHING = [
-  { pattern: /matte/i, gloss: "20-30GU" }, // 25 ± 5 GU
-  { pattern: /gloss/i, gloss: "55-75GU" }, // 65 ± 10 GU
-];
-
+// Escape ký tự đặc biệt để đưa chuỗi thường vào RegExp (VD "P/N", "Rev.").
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
 
 // Một số SIR (VD 921004601) nhúng font lệch mã ký tự 31: "Color" thành "$PMPS".
@@ -21,6 +31,7 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
 // Khoảng trắng và "/" thành ký tự điều khiển ẩn (\u0001, \u0010), vẫn nằm trong text.
 const shift31 = (s) =>
   [...s].map((c) => String.fromCharCode(c.charCodeAt(0) - 31)).join("");
+// label("Color") → regex khớp cả "Color" lẫn "$PMPS".
 const label = (s) => `(?:${escapeRe(s)}|${escapeRe(shift31(s))})`;
 
 // Gom khoảng trắng; N/A và ô trống đều coi là "không có".
@@ -29,9 +40,14 @@ function clean(value) {
   return /^(n\/?a|-)?$/i.test(text) ? "" : text;
 }
 
+// "1,234.5" → 1234.5 (bỏ dấu phẩy ngăn cách hàng nghìn).
 const num = (value) => Number(String(value).replace(/,/g, ""));
 
 // Đọc text vector từ PDF; đây là lựa chọn nhanh hơn OCR.
+// pdfjs trả về từng mẩu text kèm toạ độ (x, y). Ta tự ghép lại thành dòng:
+//   - mẩu nào có y lệch nhau < 2pt coi là cùng một dòng
+//   - dòng xếp từ trên xuống (y giảm dần), trong dòng xếp trái → phải (x tăng)
+// Kết quả là text giống như mắt người đọc, để regex phía sau dò theo dòng.
 async function extractTextFromPDF(pdfPath) {
   const dataBuffer = fs.readFileSync(pdfPath);
   const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -45,13 +61,15 @@ async function extractTextFromPDF(pdfPath) {
     const page = await pdf.getPage(i);
     const content = await page.getTextContent();
     await page.getOperatorList(); // nạp font để nhận ra dấu tick ZapfDingbats
+    // Tra tên font của mẩu text (dùng để nhận ra font ZapfDingbats).
     const fontName = (id) =>
       page.commonObjs.has(id) ? page.commonObjs.get(id).name || "" : "";
-    const rows = new Map();
-    const ticks = [];
+    const rows = new Map(); // y của dòng → các mẩu text trên dòng đó
+    const ticks = []; // dấu ✔ tách riêng, gắn vào dòng sau
     for (const item of content.items) {
       const text = item.str || "";
-      if (!text.trim()) continue;
+      if (!text.trim()) continue; // bỏ mẩu rỗng
+      // transform[4], [5] = toạ độ x, y của mẩu text trên trang.
       const x = item.transform ? item.transform[4] : 0;
       const y = item.transform ? item.transform[5] : 0;
       // Ô tick in sẵn: "✔", hoặc "4" trong font ZapfDingbats.
@@ -59,6 +77,7 @@ async function extractTextFromPDF(pdfPath) {
         ticks.push({ x, y, text: "✔" });
         continue;
       }
+      // Tìm dòng đã có với y gần bằng (lệch < 2pt); không có thì mở dòng mới.
       const rowKey = [...rows.keys()].find((key) => Math.abs(key - y) < 2) ?? y;
       if (!rows.has(rowKey)) rows.set(rowKey, []);
       rows.get(rowKey).push({ x, y, text, rowKey });
@@ -71,6 +90,7 @@ async function extractTextFromPDF(pdfPath) {
         new RegExp(`^[\\s\\x00-\\x1f]*${label("N/A")}[\\s\\x00-\\x1f]*$`).test(it.text),
       );
     for (const tick of ticks) {
+      // N/A gần nhất: lệch dọc < 8pt, lệch ngang < 60pt; không có thì để tick thành dòng riêng.
       const near = naLabels
         .filter((na) => Math.abs(na.y - tick.y) < 8 && Math.abs(na.x - tick.x) < 60)
         .sort((a, b) => Math.abs(a.y - tick.y) - Math.abs(b.y - tick.y))[0];
@@ -78,6 +98,7 @@ async function extractTextFromPDF(pdfPath) {
       if (!rows.has(key)) rows.set(key, []);
       rows.get(key).push(tick);
     }
+    // Ghép thành text: dòng trên trước (y lớn = ở trên trong toạ độ PDF).
     const lines = [...rows.entries()]
       .sort(([first], [second]) => second - first)
       .map(([, items]) =>
@@ -91,9 +112,11 @@ async function extractTextFromPDF(pdfPath) {
   return pages.join("\n");
 }
 
-// Chạy OCR khi PDF không có đủ text vector để phân tích.
+// Chạy OCR khi PDF không có đủ text vector để phân tích (VD file scan).
+// Mỗi trang: render ra ảnh PNG (scale 2 cho nét) → Tesseract nhận chữ tiếng Anh.
 async function extractTextWithOCR(pdfPath) {
   console.log(`[OCR] Đang quét hình ảnh từ file: ${path.basename(pdfPath)}...`);
+  // pdfjs chạy trên Node cần canvas giả lập các object của trình duyệt.
   const Canvas = require("canvas");
   global.Image = Canvas.Image;
   global.ImageData = Canvas.ImageData;
@@ -130,8 +153,15 @@ async function extractTextWithOCR(pdfPath) {
 // Bản vẽ (OP/die-cut) có ô tiêu đề "ERP No."; còn lại coi là SIR.
 const isDrawing = (text) => /\bERP\s*No\./i.test(text);
 
-// Đọc ô tiêu đề của bản vẽ.
+// Đọc ô tiêu đề (title block) của bản vẽ. Mỗi trường lấy bằng regex theo nhãn:
+//   ERP No. 910010626         → pn
+//   Rev. 01                   → rev
+//   Material 350gsm+K3(...)   → material (cả phần sau nhãn đến hết dòng)
+//   Color 2C Drawn By ...     → color (phần giữa "Color" và "Drawn By")
+//   Finishing Matte Aqua-base → finishing (dùng để tra gloss)
+//   Size 292 x 90 x 125       → dimension, Tolerance +/-2 → dung sai
 function parseDrawing(text) {
+  // Lấy nhóm (...) đầu tiên của regex, không thấy thì null.
   const get = (re) => text.match(re)?.[1] ?? null;
   const size = text.match(
     /^Size\s+([\d.,]+)\s*x\s*([\d.,]+)\s*x\s*([\d.,]+)/im,
@@ -155,12 +185,20 @@ function parseDrawing(text) {
 }
 
 // Đọc thông tin SIR (Sample Inspection Report).
+//   pn, rev   : dòng chỉ gồm "<9-10 số> <rev>", VD "910010626 01A"
+//   material  : chuỗi đầu tiên chứa "gsm" ... "flute"
+//   dimension : cột tiêu chuẩn của dòng Length/Width/Height trong bảng Test Details
+//   color, glossUnit : ô giá trị của dòng Color / Gloss Unit
+//   glossTable: bảng gloss chuẩn in cuối SIR (để tra gloss theo Finishing)
+//   sirResult : kết quả cột Result của SIR
 function parseSir(text) {
   const lines = text.split(/\r?\n/);
   const idLine = text.match(/^\s*(\d{9,10})\s+(\d{2}[A-Z]?)\s*$/m);
   const material = text.match(/(\S*gsm[^\n]*?flute\)?)/i);
 
   // Dòng bảng Test Details: "<nhãn> ... ±2mm <tiêu chuẩn> <mẫu 1> ...".
+  // Tìm dòng có nhãn + "±...mm", lấy số ngay sau "mm" làm tiêu chuẩn.
+  // Dung sai lấy từ dòng đầu tiên tìm được (3 dòng dùng chung một dung sai).
   let tolerance = null;
   const dimRow = (name) => {
     const re = new RegExp(label(name), "i");
@@ -193,6 +231,8 @@ function parseSir(text) {
     material: clean(material?.[1]),
     color: rowValue("Color"),
     glossUnit: rowValue("Gloss Unit"),
+    glossTable: parseGlossTable(lines),
+    // Thiếu 1 trong 3 kích thước thì coi như không đọc được.
     dimension: values.every((v) => v !== null) ? { values, tolerance } : null,
     sirResult: parseSirResults(lines),
   };
@@ -218,6 +258,7 @@ const SIR_CHECKBOX_ROWS = [
   "Surface Finishing",
   "Gloss Unit",
 ];
+// Một token là số: "292", "1,234", "147.33".
 const NUMBER = /^\d[\d,]*(?:\.\d+)?$/;
 
 // Đọc cột Result của SIR và tự kiểm tra lại số đo so với tiêu chuẩn.
@@ -226,6 +267,7 @@ const NUMBER = /^\d[\d,]*(?:\.\d+)?$/;
 function parseSirResults(lines) {
   const NA = label("N/A");
   const WS = "[\\s\\x00-\\x1f]*"; // font lệch dùng ký tự điều khiển thay khoảng trắng
+  // Chữ PASS / FAIL / N/A ở cuối dòng = cột Result.
   const resultRe = new RegExp(
     `(?:^|\\s)(${label("PASS")}|${label("FAIL")}|${NA})${WS}$`,
   );
@@ -241,6 +283,7 @@ function parseSirResults(lines) {
     (line) => new RegExp(`${NA}${WS}✔?${WS}$`).test(line) && !/±/.test(line),
   );
 
+  // ---- Phần 1: các dòng có số đo ----
   const rows = [];
   for (const name of SIR_MEASURED_ROWS) {
     const line = findLine(name);
@@ -248,6 +291,7 @@ function parseSirResults(lines) {
       rows.push({ name, result: "?", ok: false, note: "Không đọc được dòng này" });
       continue;
     }
+    // Đọc chữ ở cột Result. FAIL → không đạt; PASS/N/A → tạm coi là đạt.
     const token = line.match(resultRe)[1];
     const result = new RegExp(`^${NA}$`).test(token)
       ? "N/A"
@@ -257,15 +301,20 @@ function parseSirResults(lines) {
     const row = { name, result, ok: result !== "FAIL", note: "" };
     if (result === "FAIL") row.note = "SIR ghi FAIL";
 
+    // Tự kiểm tra lại: SIR ghi PASS nhưng số đo thực tế có thể vượt chuẩn.
     // Lấy 5 số cuối dòng: tiêu chuẩn, 3 mẫu, trung bình.
     const tokens = line.replace(resultRe, "").trim().split(/\s+/);
     const tail = [];
     while (tokens.length && NUMBER.test(tokens.at(-1))) tail.unshift(num(tokens.pop()));
+    // Dung sai: "±2mm" (tuyệt đối) hoặc "± 10%" (phần trăm của tiêu chuẩn).
     const tol = line.match(/±\s*([\d.]+)\s*(mm|%)/);
     const isMin = /Brusting|Edge Crush/.test(name); // tiêu chuẩn dạng "≥"
     if (result === "PASS" && tail.length === 5 && (tol || isMin)) {
-      const [std, ...samples] = tail.slice(0, 4);
+      const [std, ...samples] = tail.slice(0, 4); // bỏ số trung bình
+      // Giới hạn lệch cho phép: % → đổi ra số tuyệt đối theo tiêu chuẩn.
       const limit = tol && (tol[2] === "%" ? (std * num(tol[1])) / 100 : num(tol[1]));
+      // Mẫu lỗi: loại "≥" thì nhỏ hơn chuẩn; loại "±" thì lệch quá giới hạn
+      // (+1e-9 để tránh sai số làm tròn số thực).
       const bad = samples.filter((s) =>
         isMin ? s < std : Math.abs(s - std) > limit + 1e-9,
       );
@@ -277,6 +326,10 @@ function parseSirResults(lines) {
     rows.push(row);
   }
 
+  // ---- Phần 2: các dòng ô tick (☐ Đạt  N/A ☐) ----
+  // Ghép theo thứ tự: dòng tick thứ i ↔ SIR_CHECKBOX_ROWS[i]. Nếu số dòng tick
+  // đọc được khác số dòng của form thì không ghép được → báo "Không đọc được".
+  // Tick ô Đạt hoặc ô N/A đều OK; tick cả 2 hoặc không tick ô nào → lỗi.
   SIR_CHECKBOX_ROWS.forEach((name, i) => {
     const line =
       checkboxLines.length === SIR_CHECKBOX_ROWS.length ? checkboxLines[i] : null;
@@ -291,19 +344,49 @@ function parseSirResults(lines) {
     rows.push({ name, ...row });
   });
 
+  // SIR Result chỉ PASS khi mọi dòng đều OK.
   return { rows, allPass: rows.every((r) => r.ok) };
 }
 
-const expectedGloss = (finishing) =>
-  GLOSS_BY_FINISHING.find(({ pattern }) => pattern.test(finishing || ""))
-    ?.gloss ?? "";
+// Đọc bảng "Surface Finishing Requirement" in ở cuối SIR, mỗi dòng dạng:
+//   "<Material> <tâm> ± <dung sai> GU [Remark]"   VD: "Matte coating 25 ± 5 GU"
+// Kết quả: [{ name: "Matte coating", key: "matte", gloss: "20-30GU" }, ...]
+// - key = chữ đầu của tên (Matte/Gloss/...) để dò trong Finishing của bản vẽ.
+// - gloss = tâm ± dung sai đổi thành khoảng "min-maxGU", đúng format ô Gloss Unit của SIR.
+// Dòng bị tách layout chỉ còn số (VD "20 ± 10 GU Milwaukee") không có tên nên bỏ qua.
+function parseGlossTable(lines) {
+  const rowRe = /^\s*([A-Za-z][^±\d]*?)\s+(\d+(?:\.\d+)?)\s*±\s*(\d+(?:\.\d+)?)\s*GU\b/;
+  const table = [];
+  for (const line of lines) {
+    const m = line.match(rowRe);
+    if (!m) continue;
+    const [center, tol] = [num(m[2]), num(m[3])];
+    table.push({
+      name: m[1].trim(),
+      key: m[1].trim().split(/[\s,]/)[0].toLowerCase(),
+      gloss: `${center - tol}-${center + tol}GU`,
+    });
+  }
+  return table;
+}
 
+// Gloss mong đợi: tìm dòng trong bảng SIR có key xuất hiện trong Finishing bản vẽ.
+// VD Finishing "Matte Aqua-base" chứa "matte" → dòng "Matte coating" → "20-30GU".
+// Không có Finishing, hoặc SIR không in bảng → "" (coi như không yêu cầu gloss).
+function expectedGloss(finishing, glossTable = []) {
+  const words = (finishing || "").toLowerCase().split(/[\s,/-]+/);
+  return glossTable.find((row) => words.includes(row.key))?.gloss ?? "";
+}
+
+// Hiển thị kích thước: { values: [292, 90, 125], tolerance: 2 } → "292 x 90 x 125 mm (±2)".
 const formatDim = (d) =>
   d
     ? `${d.values.join(" x ")} mm${d.tolerance != null ? ` (±${d.tolerance})` : ""}`
     : "";
 
 // Mẫu khoanh đỏ: ô nhãn (đứng riêng, hoặc dạng font lệch) và ô chứa đúng giá trị SIR.
+// labelCells("Rev") khớp ô "Rev", "Rev.", "Rev:" (chỉ ô đứng riêng, tránh khoanh nhầm câu dài).
+// valueCell("01A") khớp ô có đúng giá trị "01A"; giá trị rỗng thì không khoanh gì.
 const labelCells = (...names) =>
   names.map(
     (n) =>
@@ -316,9 +399,16 @@ const valueCell = (v) =>
 
 // So sánh bản vẽ với SIR; trả về từng mục kèm giá trị hai bên.
 // PASS chỉ khi giống hệt nhau (chỉ gộp khoảng trắng thừa do tách text PDF).
+// Mỗi mục có:
+//   ok          : true = khớp
+//   patterns    : regex dò từng ô text trong SIR để khoanh đỏ khi không khớp
+//   rowPatterns : regex dò cả dòng (khoanh nguyên dòng bảng)
 function compareDocs(drawing, sir) {
+  // Hai bên đều phải có giá trị (thiếu = FAIL) và giống hệt nhau.
   const same = (a, b) => !!a && clean(a) === clean(b);
-  const gloss = expectedGloss(drawing.finishing);
+  // Gloss mong đợi suy ra từ Finishing bản vẽ + bảng gloss in trong chính SIR.
+  const gloss = expectedGloss(drawing.finishing, sir.glossTable);
+  // Dimension: cả 3 số Dài/Rộng/Cao và dung sai ± đều phải bằng nhau.
   const dimOk =
     !!drawing.dimension &&
     !!sir.dimension &&
@@ -327,6 +417,7 @@ function compareDocs(drawing, sir) {
 
   return [
     {
+      // P/N: ERP No. bản vẽ = TTI P/N trong SIR.
       name: "P/N",
       drawing: drawing.pn,
       sir: sir.pn,
@@ -334,6 +425,7 @@ function compareDocs(drawing, sir) {
       patterns: [...labelCells("TTI P/N"), ...valueCell(sir.pn)],
     },
     {
+      // Revision: "01" ≠ "01A", phải giống hệt.
       name: "Revision",
       drawing: drawing.rev,
       sir: sir.rev,
@@ -341,6 +433,7 @@ function compareDocs(drawing, sir) {
       patterns: [...labelCells("Rev"), ...valueCell(sir.rev)],
     },
     {
+      // Material: chuỗi giấy/flute, VD "350gsm+K3(...; B flute)".
       name: "Material",
       drawing: drawing.material,
       sir: sir.material,
@@ -356,6 +449,7 @@ function compareDocs(drawing, sir) {
       patterns: [...labelCells("Color"), ...valueCell(sir.color)],
     },
     {
+      // Dimension: bản vẽ lấy Size (hoặc Blank Size cho die-cut), SIR lấy cột tiêu chuẩn.
       name: "Dimension",
       drawing: formatDim(drawing.dimension),
       sir: formatDim(sir.dimension),
@@ -369,8 +463,12 @@ function compareDocs(drawing, sir) {
       ],
     },
     {
+      // Gloss Unit: khoảng gloss tra từ bảng SIR theo Finishing phải = ô Gloss Unit của SIR.
+      // Cả hai rỗng (không Finishing, không ghi gloss) = PASS.
       name: "Gloss Unit",
-      drawing: `${drawing.finishing || "N/A"} → ${gloss || "N/A"}`,
+      drawing: `${drawing.finishing || "N/A"} → ${
+        gloss || (drawing.finishing && !sir.glossTable?.length ? "SIR không có bảng gloss" : "N/A")
+      }`,
       sir: sir.glossUnit || "N/A",
       ok: gloss === sir.glossUnit,
       patterns: [...labelCells("Gloss Unit"), ...valueCell(sir.glossUnit)],
@@ -378,7 +476,8 @@ function compareDocs(drawing, sir) {
   ];
 }
 
-// Đọc text, fallback OCR nếu text vector không có P/N.
+// Đọc 1 file PDF → object dữ liệu (Drawing hoặc SIR).
+// Thử text vector trước (nhanh); nếu không ra P/N thì có thể là file scan → OCR.
 async function processPDF(filePath) {
   console.log(`Đang phân tích: ${path.basename(filePath)}...`);
   let text = await extractTextFromPDF(filePath);
@@ -400,6 +499,8 @@ async function processPDF(filePath) {
 }
 
 // Tạo bản sao SIR và khoanh đỏ các dòng liên quan đến những mục mismatch.
+// Dùng 2 thư viện: pdfjs để đọc vị trí text, pdf-lib để vẽ khung đỏ lên bản sao.
+// File gốc không bị sửa; bản khoanh lưu thành "<tên>_highlighted.pdf".
 async function highlightSirMismatches(sirFilePath, mismatches) {
   if (!mismatches.length) return null;
 
@@ -416,6 +517,7 @@ async function highlightSirMismatches(sirFilePath, mismatches) {
     const sourcePage = await sourcePdf.getPage(pageIndex);
     const content = await sourcePage.getTextContent();
     const outputPage = outputPdf.getPage(pageIndex - 1);
+    // Vẽ 1 khung đỏ bao quanh các ô truyền vào (nới ra vài pt cho dễ nhìn).
     const box = (cells) => {
       const left = Math.min(...cells.map((c) => c.x));
       const right = Math.max(...cells.map((c) => c.x + c.width));
@@ -447,6 +549,7 @@ async function highlightSirMismatches(sirFilePath, mismatches) {
       });
     }
 
+    // Mỗi dòng: khớp rowPatterns → khoanh cả dòng; không thì xét từng ô với patterns.
     for (const cells of rows.values()) {
       cells.sort((a, b) => a.x - b.x);
       const rowText = cells.map((c) => c.text).join(" ");
@@ -483,6 +586,7 @@ async function comparePDFs(file1Path, file2Path) {
     );
   }
 
+  // So 6 mục giữa bản vẽ và SIR, in ra màn hình.
   const checks = compareDocs(drawing, sir);
   console.log(`Bản vẽ: ${path.basename(drawing.filePath)}`);
   console.log(`SIR   : ${path.basename(sir.filePath)}`);
@@ -492,6 +596,7 @@ async function comparePDFs(file1Path, file2Path) {
     console.log(`     Bản vẽ: ${c.drawing || "Không tìm thấy"}`);
     console.log(`     SIR   : ${c.sir || "Không tìm thấy"}`);
   });
+  // In kết quả tự kiểm tra cột Result của SIR.
   const { rows: sirRows, allPass: sirOk } = sir.sirResult;
   console.log(`${checks.length + 1}. SIR Result: ${sirOk ? "PASS" : "FAIL"}`);
   for (const r of sirRows) {
@@ -500,6 +605,7 @@ async function comparePDFs(file1Path, file2Path) {
     );
   }
 
+  // SIR Result lỗi → thêm thành 1 mục FAIL, khoanh đỏ các dòng bị lỗi.
   if (!sirOk) {
     const failed = sirRows.filter((r) => !r.ok);
     checks.push({
@@ -512,6 +618,7 @@ async function comparePDFs(file1Path, file2Path) {
     });
   }
 
+  // Gom các mục FAIL → dùng để khoanh đỏ và trả về cho server.js.
   const mismatches = checks
     .filter((c) => !c.ok)
     .map(({ name, drawing: file1, sir: file2, patterns, rowPatterns }) => ({
@@ -530,7 +637,8 @@ async function comparePDFs(file1Path, file2Path) {
   return { isPass: mismatches.length === 0, mismatches, highlightedPath };
 }
 
-// Gom các PDF trong thư mục theo 9 số đầu của tên file.
+// Gom các PDF trong thư mục theo 9 số đầu của tên file (= P/N).
+// VD "910010626-01A SIR..." và "910010626-01A_GIFT BOX..." vào cùng nhóm 910010626.
 function groupPDFsByPrefix(dir) {
   const groups = new Map();
   for (const name of fs.readdirSync(dir)) {
@@ -547,6 +655,7 @@ function groupPDFsByPrefix(dir) {
 }
 
 // So sánh từng cặp file có cùng 9 số đầu trong thư mục.
+// Nhóm không đúng 2 file → SKIP; lỗi khi so 1 nhóm → ghi ERROR rồi chạy tiếp nhóm khác.
 async function compareFolder(dir) {
   const summary = [];
   for (const [prefix, files] of groupPDFsByPrefix(dir)) {
@@ -578,6 +687,9 @@ async function compareFolder(dir) {
 }
 
 // Chỉ chạy CLI khi gọi trực tiếp, không chạy khi server.js require file này.
+//   node index.js                     → so thư mục sample_pdfs
+//   node index.js <thư_mục>           → so thư mục khác
+//   node index.js <file1> <file2>     → so đúng 2 file
 if (require.main === module) {
   const [arg1, arg2] = process.argv.slice(2);
   const run = () => {
