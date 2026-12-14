@@ -19,6 +19,8 @@ Width/ C hiều rộng ±2mm 90 90 91 89 90.00 PASS
 Height/ Chiều cao ±2mm 125 125 124 126 125.00 PASS
 *Color 2C BLACK + PMS158C Committed to follow TTI color standard N/A
 Gloss Unit 20-30GU Committed to follow TTI color standard N/A
+Abrasion 1000 Strokes Committed to follow TTI color standard ✔ N/A
+Edge Surface Finishing crush strength (Lbs Matte Aqua-base /inch)/ Nén c ạ nh Committed to follow TTI color standard ✔ N/A
 Corrugated,Brushed 10 ± 8 GU
 20 ± 10 GU Milwaukee
 Matte coating 25 ± 5 GU
@@ -26,11 +28,10 @@ Gloss coating 65 ± 10 GU for Reference`;
 
 const failed = (checks) => checks.filter((c) => !c.ok).map((c) => c.name);
 
-// Phải giống hệt: 01 ≠ 01A, 2C ≠ 2C BLACK + PMS158C.
-assert.deepStrictEqual(failed(compareDocs(drawing, parseSir(sirText))), [
-  "Revision",
-  "Color",
-]);
+// Revision chỉ so số: 01 = 01A. Color phải giống hệt: 2C ≠ 2C BLACK + PMS158C.
+assert.deepStrictEqual(failed(compareDocs(drawing, parseSir(sirText))), ["Color"]);
+// Số revision khác nhau → FAIL.
+assert.ok(failed(compareDocs(drawing, parseSir(sirText.replace("910010626 01A", "910010626 02A")))).includes("Revision"));
 
 const goodSirText = sirText
   .replace("910010626 01A", "910010626 01")
@@ -51,14 +52,32 @@ assert.deepStrictEqual(
   parseSir(goodSirText).glossTable.map((r) => `${r.key}:${r.gloss}`),
   ["corrugated:2-18GU", "matte:20-30GU", "gloss:55-75GU"],
 );
-// Finishing Gloss → tra bảng ra 55-75GU, SIR ghi 20-30GU → FAIL.
+// Surface Finishing của SIR khác Finishing bản vẽ → FAIL.
+assert.strictEqual(parseSir(goodSirText).surfaceFinishing, "Matte Aqua-base");
+assert.deepStrictEqual(
+  failed(compareDocs(drawing, parseSir(goodSirText.replace("Lbs Matte Aqua-base", "Lbs Others")))),
+  ["Surface Finishing"],
+);
+// Giá trị rơi xuống dòng riêng ngay sau (SIR 910 thật).
+assert.strictEqual(
+  parseSir(goodSirText.replace("Lbs Matte Aqua-base /inch)/ Nén c ạ nh Committed to follow TTI color standard ✔ N/A", "Lbs /inch)/ Nén c ạ nh Committed to follow TTI color standard ✔ N/A\nOthers")).surfaceFinishing,
+  "Others",
+);
+// Finishing Gloss → tra bảng ra 55-75GU, SIR ghi 20-30GU → FAIL; Abrasion cần 600 Strokes → FAIL.
 assert.deepStrictEqual(
   failed(compareDocs({ ...drawing, finishing: "UV Gloss" }, parseSir(goodSirText))),
-  ["Gloss Unit"],
+  ["Gloss Unit", "Surface Finishing", "Abrasion"],
 );
-// SIR không in bảng gloss → không tra được → FAIL (không đoán bừa).
 assert.deepStrictEqual(
-  failed(compareDocs(drawing, parseSir(goodSirText.replace(/\nMatte coating[^\n]*/, "")))),
+  failed(compareDocs({ ...drawing, finishing: "UV Gloss" }, parseSir(goodSirText.replace("20-30GU", "55-75GU").replace("1000 Strokes", "600 Strokes").replace("Lbs Matte Aqua-base", "Lbs UV Gloss")))),
+  [],
+);
+// P/N 91: gloss cố định (Matte → 20-30GU), không cần bảng gloss trong SIR.
+const noTable = parseSir(goodSirText.replace(/\nMatte coating[^\n]*/, ""));
+assert.deepStrictEqual(failed(compareDocs(drawing, noTable)), []);
+// P/N khác: SIR không in bảng gloss → không tra được → FAIL (không đoán bừa).
+assert.deepStrictEqual(
+  failed(compareDocs({ ...drawing, pn: "930012745" }, { ...noTable, pn: "930012745" })),
   ["Gloss Unit"],
 );
 

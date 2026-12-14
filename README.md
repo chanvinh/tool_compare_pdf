@@ -40,7 +40,7 @@ Nhóm nào không đủ đúng 2 file thì bị **SKIP**. Cuối lần chạy, t
 
 ```
 TỔNG KẾT:
-  910010626: FAIL: Revision, Color
+  910010626: FAIL: Color
   930012745: PASS
 ```
 
@@ -77,7 +77,7 @@ Kết quả trả về:
 {
   "success": true,
   "isPass": false,
-  "mismatches": [{ "name": "Revision", "file1": "01", "file2": "01A" }],
+  "mismatches": [{ "name": "Color", "file1": "2C", "file2": "2C BLACK + PMS158C" }],
   "highlightedPdfBase64": "<SIR khoanh đỏ dạng base64, null nếu PASS>",
   "fileName": "910010626-01A SIR_highlighted.pdf"
 }
@@ -92,13 +92,18 @@ Hai bên phải **giống hệt nhau**. Tool chỉ bỏ qua khoảng trắng th�
 | Mục | Bản vẽ | SIR | Ghi chú |
 |---|---|---|---|
 | P/N | `ERP No.` | TTI P/N | |
-| Revision | `Rev.` | Rev | `01` ≠ `01A` |
+| Revision | `Rev.` | Rev | Chỉ so phần số: `01` = `01A`, `01` ≠ `02` |
 | Material | `Material` | dòng chứa `gsm ... flute` | |
 | Color | `Color` | ô Color | Ô trống và `N/A` đều coi là không có màu |
 | Dimension | `Size` + `Tolerance +/-` | cột tiêu chuẩn của Length/Width/Height | Die-cut ghi Size `0x0x0` thì lấy `Blank Size`, cao = 0 |
 | Gloss Unit | `Finishing` | ô Gloss Unit | Xem phần bên dưới |
+| Surface Finishing | `Finishing` | ô Surface Finishing | Phải giống hệt. Ô trống và `N/A` coi là không có |
+| Abrasion | `Finishing` | ô Abrasion | Matte → `1000 Strokes`, Gloss → `600 Strokes` |
 
-**Gloss Unit:** khoảng gloss mong đợi **không cố định trong code** mà được tra từ bảng *Surface Finishing Requirement* in ở cuối chính SIR đó:
+**Gloss Unit:**
+
+- **P/N bắt đầu bằng `91`**: cố định theo Finishing. Matte → `20-30GU`, Gloss → `55-75GU`.
+- **P/N khác**: khoảng gloss mong đợi được tra từ bảng *Surface Finishing Requirement* in ở cuối chính SIR đó:
 
 ```
 Matte coating 25 ± 5 GU     →  20-30GU
@@ -108,7 +113,7 @@ Gloss coating 65 ± 10 GU    →  55-75GU
 Ví dụ: Finishing bản vẽ là `Matte Aqua-base`, có chữ "Matte", nên gloss mong đợi là `20-30GU`. Giá trị này phải bằng ô Gloss Unit của SIR.
 
 - Không có Finishing và SIR cũng không ghi gloss → PASS.
-- Có Finishing nhưng SIR không in bảng gloss → FAIL (`SIR không có bảng gloss`).
+- Có Finishing nhưng SIR không in bảng gloss → FAIL (`SIR không có bảng gloss`). Không áp dụng cho P/N `91`.
 
 ### Kiểm tra cột Result của SIR
 
